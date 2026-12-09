@@ -159,3 +159,8 @@ callback URL must match it.
 | `Bad path: .github/workflows/...` | Only top-level `deploy.yml` and `deploy-*.yml` are allowed there; `checkPath` blocks other workflow names |
 | GitHub rejects a pushed workflow file | The App lacks Workflows: Read and write, or the updated permissions weren't accepted on the installation |
 | Invalid key / PEM errors | `GITHUB_APP_PRIVATE_KEY` lost its `\n` newlines when pasted |
+| `Git Repository is empty` (`get-a-reference`) from `commit_files` or `edit_file` | **Known issue, fix pending.** A repo with no commits has no branch to read, so the Git Data API flow can't create the first commit. Make the first commit yourself (for example add a README on GitHub), or use `git_credentials` (write) and a real `git push` from the sandbox. |
+| `Bad path: .github/workflows/ci.yml` | CI-style names are blocked. Name the file `deploy-*.yml` (for example `deploy-ci.yml`); the workflow's own `name:` can still say CI |
+| `Object does not exist ... update-a-reference` from `edit_file` | Seen once and a retry succeeded. Check `list_commits` to see whether the write landed before retrying |
+| `fatal: could not read Username` from git with a `git_credentials` token | The token expired (about 1 hour) or was mistyped. Call `git_credentials` again and push right away |
+| `git push` rejected for a workflow file with a `git_credentials` token | Those tokens are Contents-only. Push workflow files with `commit_files` or `edit_file` instead (names `deploy*.yml` only) |
