@@ -51,6 +51,21 @@ which `tsc --noEmit` misses. Set `BASE_URL` and `OAUTH_SECRET` to any values for
   only appear in the tool result. Log the repo and mode only.
 - Never commit secrets. `.env*` is gitignored; `.env.example` holds names only.
 
+## Known issues and ideas
+
+- **Empty repos (bug, found 2026-12-07).** `commit_files` and `edit_file` fail with "Git Repository is empty" on a
+  repo with no commits, because the shared `commit` helper reads the branch ref first and an empty repo has none.
+  Suggested fix: detect that case and create the first commit with the Contents API (`PUT /repos/{owner}/{repo}/contents/{path}`
+  creates the default branch from nothing), then continue with the normal Git Data flow for the remaining files.
+  Until then the workaround is a real `git push` with a `git_credentials` write token, or a first commit made on GitHub.
+- **Error messages.** `Bad path` doesn't say why. It should name the rule (for example "only deploy.yml and
+  deploy-*.yml are allowed under .github/workflows"), because a CI workflow named `ci.yml` is a natural thing to try.
+- **Transient `edit_file` failure.** One call failed with "Object does not exist" on the ref update and succeeded on
+  an identical retry; no commit had been created. Not reproduced. If it recurs, consider retrying the ref update once
+  inside the helper.
+- **Token lifetime.** `git_credentials` tokens last about an hour. A long session that pushes later with an old token
+  gets `could not read Username` from git; the fix is simply to request a new token.
+
 ## Dependency pins
 
 `mcp-handler` is pinned to `1.1.0` and `@modelcontextprotocol/sdk` to `1.26.0`. `mcp-handler` 2.x requires
