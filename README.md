@@ -20,7 +20,7 @@ delete files, and hand Claude's sandbox a short-lived token for real git.
 | `git_credentials(repo, mode?)` | Issues a short-lived (about 1 hour) GitHub token limited to one repo and Contents read or write, for using real git from Claude's sandbox. `mode` is `read` (default) or `write`. |
 | `create_branch(repo, branch, from?)` | Creates a branch from `from`, or from the repo's default branch if omitted. |
 | `edit_file(repo, branch, path, edits[], message)` | Edits one existing text file in place. Each edit is `{ old_str, new_str, replace_all? }`, and `old_str` must match exactly once unless `replace_all` is set. Send only the changed snippets instead of the whole file. |
-| `commit_files(repo, branch, message, files[], delete[]?)` | Writes up to 100 files and/or deletes up to 100 paths in a single commit via the Git Data API. Each file is `{ path, content, encoding }` with `encoding` of `utf-8` or `base64`. |
+| `commit_files(repo, branch, message, files[], delete[]?)` | Writes up to 100 files and/or deletes up to 100 paths in a single commit via the Git Data API. Each file is `{ path, content, encoding }` with `encoding` of `utf-8` or `base64`. Works on an empty repo too: the first file is written through the Contents API (which creates the default branch), so that first push is two commits. |
 
 `repo` can be a bare name (owner defaults to `GITHUB_OWNER`) or `owner/name`.
 
@@ -117,6 +117,7 @@ npm install
 cp .env.example .env.local   # fill in the values
 npm run dev
 npx tsc --noEmit             # typecheck
+npm test                     # unit tests (node:test via tsx, with a fake GitHub client)
 BASE_URL=https://example.com OAUTH_SECRET=x npm run build   # also checks route export types; run before pushing
 ```
 
@@ -159,8 +160,8 @@ callback URL must match it.
 | `Bad path: .github/workflows/...` | Only top-level `deploy.yml` and `deploy-*.yml` are allowed there; `checkPath` blocks other workflow names |
 | GitHub rejects a pushed workflow file | The App lacks Workflows: Read and write, or the updated permissions weren't accepted on the installation |
 | Invalid key / PEM errors | `GITHUB_APP_PRIVATE_KEY` lost its `\n` newlines when pasted |
-| `Git Repository is empty` (`get-a-reference`) from `commit_files` or `edit_file` | **Known issue, fix pending.** A repo with no commits has no branch to read, so the Git Data API flow can't create the first commit. Make the first commit yourself (for example add a README on GitHub), or use `git_credentials` (write) and a real `git push` from the sandbox. |
-| `Bad path: .github/workflows/ci.yml` | CI-style names are blocked. Name the file `deploy-*.yml` (for example `deploy-ci.yml`); the workflow's own `name:` can still say CI |
-| `Object does not exist ... update-a-reference` from `edit_file` | Seen once and a retry succeeded. Check `list_commits` to see whether the write landed before retrying |
+| `The repository has no commits yet` from `edit_file`, `create_branch` or `list_files` | Those tools need an existing commit. Create the first one with `commit_files` (it handles empty repos). Fixed 2026-12-09: `commit_files` used to fail here with `Git Repository is empty` |
+| `Bad path: ... (reason)` | The message now says why. Under `.github/workflows` only `deploy.yml` and `deploy-*.yml` are allowed, so name a CI file `deploy-ci.yml`; the workflow's own `name:` can still say CI |
+| `Object does not exist ... update-a-reference` | GitHub sometimes can't see a just-created commit yet. The server retries this error up to twice itself; if it still fails, check `list_commits` to see whether the write landed before retrying |
 | `fatal: could not read Username` from git with a `git_credentials` token | The token expired (about 1 hour) or was mistyped. Call `git_credentials` again and push right away |
 | `git push` rejected for a workflow file with a `git_credentials` token | Those tokens are Contents-only. Push workflow files with `commit_files` or `edit_file` instead (names `deploy*.yml` only) |

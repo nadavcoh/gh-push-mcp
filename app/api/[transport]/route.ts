@@ -80,7 +80,9 @@ const handler = createMcpHandler((server) => {
   server.tool(
     "commit_files",
     "Create, overwrite and/or delete files on a branch in one commit. Clone and inspect the repo first (or use " +
-    "list_files/read_file), then push. For small edits to an existing file, use edit_file instead.",
+    "list_files/read_file), then push. For small edits to an existing file, use edit_file instead. Works on an " +
+    "empty repo too: the first file is written through the Contents API (creating the default branch), so the first " +
+    "push can be two commits.",
     {
       repo, branch: z.string(), message: z.string(),
       files: z.array(z.object({

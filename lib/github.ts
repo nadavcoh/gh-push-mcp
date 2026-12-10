@@ -3,7 +3,7 @@ import { createAppAuth } from "@octokit/auth-app";
 
 const OWNER = process.env.GITHUB_OWNER!;
 
-const octo = () => new Octokit({
+const realOctokit = () => new Octokit({
   authStrategy: createAppAuth,
   auth: {
     appId: process.env.GITHUB_APP_ID!,
@@ -11,6 +11,18 @@ const octo = () => new Octokit({
     installationId: Number(process.env.GITHUB_INSTALLATION_ID!),
   },
 });
+let makeOctokit: () => Octokit = realOctokit;
+const octo = () => makeOctokit();
+
+/** Test hook: swap in a fake client (pass null to restore the real one). Not used in production. */
+export function __setOctokit(factory: (() => Octokit) | null) {
+  makeOctokit = factory ?? realOctokit;
+}
+
+// GitHub answers 409 "Git Repository is empty." for git data calls on a repo with no commits.
+const isEmptyRepoError = (e: unknown) =>
+  (e as { status?: number })?.status === 409 && /empty/i.test(String((e as Error)?.message));
+const EMPTY_HINT = "The repository has no commits yet. Use commit_files to create the first commit.";
 
 // Accepts "name" (owner defaults to GITHUB_OWNER) or "owner/name".
 function parseRepo(input: string) {
@@ -23,7 +35,9 @@ export async function createBranch(repoArg: string, branch: string, from?: strin
   const o = octo();
   const { owner, repo } = parseRepo(repoArg);
   const base = from ?? (await o.repos.get({ owner, repo })).data.default_branch;
-  const { data } = await o.git.getRef({ owner, repo, ref: `heads/${base}` });
+  const { data } = await o.git.getRef({ owner, repo, ref: `heads/${base}` }).catch((err: unknown) => {
+    throw isEmptyRepoError(err) ? new Error(`Nothing to branch from. ${EMPTY_HINT}`) : err;
+  });
   await o.git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha: data.object.sha });
   return data.object.sha;
 }
@@ -34,10 +48,45 @@ type Edit = { old_str: string; new_str: string; replace_all?: boolean };
 // Only deploy workflows (deploy.yml, deploy-*.yml, directly in .github/workflows) may be written.
 const DEPLOY_WORKFLOW = /^\.github\/workflows\/deploy(-[A-Za-z0-9._-]+)?\.ya?ml$/;
 
-function checkPath(p: string) {
-  if (!p || p.startsWith("/") || p.includes("..") || p.startsWith(".git/") ||
-    (p.startsWith(".github/workflows") && !DEPLOY_WORKFLOW.test(p)))
-    throw new Error(`Bad path: ${p}`);
+export function checkPath(p: string) {
+  if (!p) throw new Error("Bad path: empty path");
+  if (p.startsWith("/")) throw new Error(`Bad path: ${p} (must be relative to the repo root)`);
+  if (p.includes("..")) throw new Error(`Bad path: ${p} (".." is not allowed)`);
+  if (p.startsWith(".git/")) throw new Error(`Bad path: ${p} (.git/ is not writable)`);
+  if (p.startsWith(".github/workflows") && !DEPLOY_WORKFLOW.test(p))
+    throw new Error(
+      `Bad path: ${p} (under .github/workflows only deploy.yml and deploy-*.yml, directly in that folder, ` +
+      `can be written; for example name a CI workflow deploy-ci.yml)`);
+}
+
+// GitHub occasionally answers "Object does not exist" when the ref is updated right after the commit was
+// created (seen once, a retry succeeded). Retry that error only: a moved branch ("not a fast forward") must fail.
+async function updateRefWithRetry(o: Octokit, params: Parameters<Octokit["git"]["updateRef"]>[0]) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await o.git.updateRef(params);
+    } catch (err) {
+      if (attempt >= 2 || !/Object does not exist/i.test(String((err as Error)?.message))) throw err;
+      await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
+    }
+  }
+}
+
+// An empty repo has no branch, and the Git Data API can't create the first commit. The Contents API can:
+// it writes the first file (creating the default branch), then the rest goes through the normal flow.
+async function seedEmptyRepo(
+  o: Octokit, owner: string, repo: string, branch: string, message: string, files: F[], deletes: string[],
+): Promise<string> {
+  if (deletes.length) throw new Error("The repository is empty, so there is nothing to delete");
+  const [first, ...rest] = files;
+  const created = await o.repos.createOrUpdateFileContents({
+    owner, repo, path: first.path, message,
+    content: first.encoding === "base64" ? first.content : Buffer.from(first.content, "utf-8").toString("base64"),
+  });
+  const sha = created.data.commit.sha as string;
+  const def = (await o.repos.get({ owner, repo })).data.default_branch;
+  if (branch !== def) await o.git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha });
+  return rest.length ? commit(o, owner, repo, branch, message, rest, []) : sha;
 }
 
 // Commits on top of `headSha` (or the branch's current head). The ref update is non-force, so it fails
@@ -45,12 +94,20 @@ function checkPath(p: string) {
 async function commit(
   o: Octokit, owner: string, repo: string, branch: string, message: string,
   files: F[], deletes: string[], headSha?: string,
-) {
+): Promise<string> {
   if (!files.length && !deletes.length) throw new Error("Nothing to commit");
   [...files.map(f => f.path), ...deletes].forEach(checkPath);
   const overlap = deletes.filter(d => files.some(f => f.path === d));
   if (overlap.length) throw new Error(`Path is both written and deleted: ${overlap[0]}`);
-  const parent = headSha ?? (await o.git.getRef({ owner, repo, ref: `heads/${branch}` })).data.object.sha;
+  let parent = headSha;
+  if (!parent) {
+    try {
+      parent = (await o.git.getRef({ owner, repo, ref: `heads/${branch}` })).data.object.sha;
+    } catch (err) {
+      if (isEmptyRepoError(err)) return seedEmptyRepo(o, owner, repo, branch, message, files, deletes);
+      throw err;
+    }
+  }
   const base = await o.git.getCommit({ owner, repo, commit_sha: parent });
   const written = await Promise.all(files.map(async f => {
     const b = await o.git.createBlob({ owner, repo, content: f.content, encoding: f.encoding });
@@ -69,7 +126,7 @@ async function commit(
     throw err;
   });
   const c = await o.git.createCommit({ owner, repo, message, tree: t.data.sha, parents: [parent] });
-  await o.git.updateRef({ owner, repo, ref: `heads/${branch}`, sha: c.data.sha, force: false });
+  await updateRefWithRetry(o, { owner, repo, ref: `heads/${branch}`, sha: c.data.sha, force: false });
   return c.data.sha;
 }
 
@@ -83,7 +140,9 @@ export async function editFile(repoArg: string, branch: string, path: string, ed
   const o = octo();
   const { owner, repo } = parseRepo(repoArg);
   checkPath(path);
-  const head = (await o.git.getRef({ owner, repo, ref: `heads/${branch}` })).data.object.sha;
+  const head = (await o.git.getRef({ owner, repo, ref: `heads/${branch}` }).catch((err: unknown) => {
+    throw isEmptyRepoError(err) ? new Error(`There is no file to edit. ${EMPTY_HINT}`) : err;
+  })).data.object.sha;
   const original = await fetchText(o, owner, repo, path, head);
   let text = original;
   edits.forEach((e, i) => {
@@ -155,6 +214,9 @@ export async function listCommits(repoArg: string, ref?: string, limit = 10) {
   const { owner, repo } = parseRepo(repoArg);
   const { data } = await o.repos.listCommits({
     owner, repo, sha: ref ?? (await defaultBranch(o, owner, repo)), per_page: Math.min(Math.max(limit, 1), 50),
+  }).catch((err: unknown) => {
+    if (isEmptyRepoError(err)) return { data: [] as never[] };
+    throw err;
   });
   if (!data.length) return "No commits";
   const lines = data.map(c =>
@@ -166,7 +228,9 @@ export async function listFiles(repoArg: string, ref?: string, prefix?: string) 
   const o = octo();
   const { owner, repo } = parseRepo(repoArg);
   const r = ref ?? (await defaultBranch(o, owner, repo));
-  const { data } = await o.git.getTree({ owner, repo, tree_sha: r, recursive: "1" });
+  const { data } = await o.git.getTree({ owner, repo, tree_sha: r, recursive: "1" }).catch((err: unknown) => {
+    throw isEmptyRepoError(err) ? new Error(`Nothing to list. ${EMPTY_HINT}`) : err;
+  });
   const p = prefix?.replace(/^\/+|\/+$/g, "");
   const all = data.tree.filter(t => t.type === "blob" && (!p || t.path === p || t.path!.startsWith(`${p}/`)));
   const shown = all.slice(0, 1000);
