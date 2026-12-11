@@ -45,12 +45,15 @@ H="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
 git -c credential.helper= -c http.extraheader="$H" clone https://github.com/<owner>/<repo>.git
 ```
 
-The token covers one repo and Contents only, and GitHub expires it after about an hour. Use the repo's current name:
+The token covers one repo and Contents only, and GitHub expires it after about an hour: request it in the same step
+you push, because a token minted in an earlier turn may have expired (git then fails with `could not read Username`).
+Being Contents-only, it cannot push workflow files; use `commit_files` or `edit_file` for those (names `deploy*.yml` only).
+Use the repo's current name:
 a renamed repo is rejected until you use the new name. The sandbox must be able to reach `github.com`.
 
 Writes to `main`, `master` and the default branch are allowed. Force-pushes are not: refs are updated with
 `force: false`. Paths that are absolute, contain `..`, start with `.git/`, or start with `.github/workflows` (except `deploy.yml` and `deploy-*.yml` directly in that folder)
-are rejected.
+are rejected, and the error names the rule that applied.
 
 ## How it works
 
